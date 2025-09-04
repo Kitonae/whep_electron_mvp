@@ -14,6 +14,8 @@
   /** @type {string | null} */
   let resourceURL = null; // WHEP session resource for cleanup
   let stopFps = null; // stopper for FPS meter
+  /** @type {Record<string, {id:string,name:string,url?:string,whepEndpoint:string}>} */
+  let ndiMounts = {}; // discovered per-source mounts (id -> mount)
 
   function log(msg, obj) {
     const time = new Date().toISOString().split('T')[1].replace('Z', '');
@@ -140,53 +142,61 @@
   async function fetchSources() {
     const origin = computeBaseOrigin();
     const url = `${origin}/ndi/sources`;
-    log(`Fetching NDI sources from ${url}`);
+    log(`Fetching NDI sources/mounts from ${url}`);
     try {
       const resp = await fetch(url, { headers: { 'Accept': 'application/json' } });
       if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
       const data = await resp.json();
-      if (!data || !Array.isArray(data.sources)) {
-        throw new Error('Invalid response shape');
+      const mounts = Array.isArray(data?.mounts) ? data.mounts : [];
+      ndiMounts = {};
+      for (const m of mounts) {
+        if (m && m.id && m.whepEndpoint) {
+          ndiMounts[m.id] = { id: m.id, name: m.name || m.id, url: m.url, whepEndpoint: m.whepEndpoint };
+        }
       }
-      populateSources(data.sources);
-      log(`Loaded ${data.sources.length} sources.`);
+      populateMounts(Object.values(ndiMounts));
+      if (mounts.length) {
+        log(`Loaded ${mounts.length} mounts (per-source WHEP).`);
+      } else {
+        // Legacy fallback info (no mounts) - we still support global /whep without selection
+        const legacyCount = Array.isArray(data?.sources) ? data.sources.length : 0;
+        if (legacyCount) {
+          log(`No mounts provided; legacy sources list size=${legacyCount}. Will use global /whep endpoint only.`);
+        } else {
+          log('No mounts or legacy sources available.');
+        }
+      }
     } catch (err) {
-      log('Failed to fetch sources', { message: err.message });
-      populateSources([]);
+      log('Failed to fetch discovery', { message: err.message });
+      ndiMounts = {};
+      populateMounts([]);
     }
   }
 
-  function populateSources(list) {
+  function populateMounts(mountList) {
     if (!sourcesSel) return;
-    // Clear
     sourcesSel.innerHTML = '';
-    const placeholder = document.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = list.length ? 'Select a source…' : 'No sources found';
-    sourcesSel.appendChild(placeholder);
-    // Fill
-    for (const s of list) {
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = mountList.length ? 'None (use global /whep)' : 'No per-source mounts';
+    sourcesSel.appendChild(noneOpt);
+    for (const m of mountList) {
       const opt = document.createElement('option');
-      opt.value = s.name || s.url || String(s.id ?? 'source');
-      opt.textContent = s.name || s.url || String(s.id ?? 'source');
-      if (s.url) opt.title = s.url;
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      opt.title = m.url || m.whepEndpoint;
       sourcesSel.appendChild(opt);
     }
   }
 
-  async function selectSourceByName(name) {
-    const origin = computeBaseOrigin();
-    const url = `${origin}/ndi/select`;
-    log(`Selecting NDI source '${name}' via ${url}`);
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ source: name })
-    });
-    if (!resp.ok) {
-      let msg = `${resp.status} ${resp.statusText}`;
-      try { msg += ` ${(await resp.text()).slice(0, 200)}`; } catch {}
-      throw new Error(`NDI select failed: ${msg}`);
+  function buildAbsoluteUrl(pathOrUrl) {
+    // Returns absolute URL; if input already absolute, return as-is.
+    try {
+      const u = new URL(pathOrUrl);
+      return u.toString();
+    } catch (_) {
+      if (pathOrUrl.startsWith('/')) return computeBaseOrigin() + pathOrUrl;
+      return computeBaseOrigin() + '/' + pathOrUrl.replace(/^\/+/, '');
     }
   }
 
@@ -222,7 +232,11 @@
 
     const answerSdp = await resp.text();
     resourceURL = resp.headers.get('location') || resp.headers.get('Location');
-    if (resourceURL) log(`WHEP resource: ${resourceURL}`);
+    if (resourceURL) {
+      // Ensure absolute for cleanup fetch
+      resourceURL = buildAbsoluteUrl(resourceURL);
+      log(`WHEP resource: ${resourceURL}`);
+    }
 
     log('Applying remote SDP answer.');
     await peer.setRemoteDescription({ type: 'answer', sdp: answerSdp });
@@ -272,19 +286,33 @@
   }
 
   connectBtn.addEventListener('click', () => {
-    const selectedName = sourcesSel?.value || '';
-    const url = (endpointEl.value || '').trim();
-    if (!url) return;
+    const selectedId = sourcesSel?.value || '';
+    const userEndpoint = (endpointEl.value || '').trim();
+    if (!userEndpoint) return;
     (async () => {
-      if (selectedName) {
-        try {
-          await selectSourceByName(selectedName);
-        } catch (err) {
-          log('Error selecting NDI source', { message: err.message });
-          return; // Do not proceed to connect if selection failed
+      let endpointToUse = userEndpoint; // default: global /whep (legacy)
+      if (selectedId) {
+        const m = ndiMounts[selectedId];
+        if (!m) {
+          log('Selected mount no longer exists; refreshing discovery.');
+          await fetchSources();
+          return;
         }
+        // Prefer server-provided whepEndpoint
+        if (/^https?:/i.test(m.whepEndpoint)) {
+          endpointToUse = m.whepEndpoint;
+        } else {
+          // Combine with origin from userEndpoint
+            const origin = computeBaseOrigin();
+            endpointToUse = origin + m.whepEndpoint;
+        }
+        log(`Using per-source WHEP endpoint: ${endpointToUse}`);
+      } else {
+        log('No mount selected; using global WHEP endpoint.');
       }
-      await startWhepSession(url);
+  // Reflect the actual endpoint used in the address bar for clarity
+  try { endpointEl.value = endpointToUse; } catch {}
+      await startWhepSession(endpointToUse);
     })().catch((err) => {
       log('Error starting WHEP session', { message: err.message });
       connectBtn.disabled = false;
